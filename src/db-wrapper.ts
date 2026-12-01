@@ -236,38 +236,39 @@ function setAppliedMigrationNames(db: RootDatabaseWrapper, names: readonly strin
              ON CONFLICT(key) DO UPDATE SET value = ${value}`);
 }
 
-// Check that the database's applied migrations head `versions`, by name, as far as both go.
-// A database migrated before names were recorded has none: its applied prefix is trusted and its
-// names recorded now, so the check covers changes from here on.
+// Check that the database's recorded migration names head `versions`, as far as both go, and
+// record the names of applied migrations that have none (see below), so the check covers them
+// from here on.
 function verifyMigrationHistory(
   storage: DurableObjectStorage,
   db: RootDatabaseWrapper,
   versions: MigrationVersionDefinition[],
   appliedVersion: number,
 ): void {
-  const applied = getAppliedMigrationNames(storage.sql);
-  if (applied === null) {
-    if (appliedVersion > 0) {
-      setAppliedMigrationNames(
-        db,
-        versions.slice(0, appliedVersion).map((it) => it.name),
-      );
-    }
-    return;
-  }
-  if (applied.length !== appliedVersion) {
+  const applied = getAppliedMigrationNames(storage.sql) ?? [];
+  if (applied.length > appliedVersion) {
     throw new Error(
       `Invalid ${MIGRATION_NAMES_KEY}: ${applied.length} names recorded for schema_version ${appliedVersion}`,
     );
   }
-  // A list shorter than what was applied (a rollback to an earlier release) is checked as far
-  // as it goes and applies nothing, as before names were recorded.
+  // The recorded names must still head the list. A list shorter than them (a rollback to an
+  // earlier release) is checked as far as it goes and applies nothing.
   const checked = Math.min(applied.length, versions.length);
   for (let index = 0; index < checked; index++) {
     const listedName = versions[index]!.name;
     if (listedName !== applied[index]) {
       throw new MigrationHistoryMismatchError(index + 1, applied[index]!, listedName);
     }
+  }
+  // Fewer names than the applied version: the database was migrated before names were recorded,
+  // or an older release of this library applied the rest. Those are trusted and their names
+  // recorded, but only once the list covers the applied version; a shorter list records nothing,
+  // so the full list restored later still backfills.
+  if (applied.length < appliedVersion && versions.length >= appliedVersion) {
+    setAppliedMigrationNames(
+      db,
+      versions.slice(0, appliedVersion).map((it) => it.name),
+    );
   }
 }
 

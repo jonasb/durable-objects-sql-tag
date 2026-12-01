@@ -203,6 +203,42 @@ describe("migration history", () => {
     expect(outcome).toEqual({ names: ["Create a", "Create b"], refused: 1 });
   });
 
+  test("records a legacy database's names only once the list covers its applied version", async () => {
+    const names = await runOnEmptyDatabase(async (db) => {
+      await db.migrate([first, second]);
+      db.run(sql`DELETE FROM metadata WHERE key = 'schema_migration_names'`);
+      await db.migrate([first]);
+      const afterShorterList = appliedNames(db);
+      await db.migrate([first]);
+      await db.migrate([first, second, third]);
+      return { afterShorterList, final: appliedNames(db) };
+    });
+    expect(names).toEqual({ afterShorterList: null, final: ["Create a", "Create b", "Create c"] });
+  });
+
+  test("records the names of migrations an older release applied after the recorded ones", async () => {
+    const outcome = await runOnEmptyDatabase(async (db) => {
+      await db.migrate([first]);
+      // An older release, which records no names, applies the second migration.
+      db.run(sql`CREATE TABLE b (x)`);
+      db.run(sql`UPDATE metadata SET value = 2 WHERE key = 'schema_version'`);
+      await db.migrate([first, second]);
+      const recorded = appliedNames(db);
+      db.run(sql`UPDATE metadata SET value = '["Create a"]' WHERE key = 'schema_migration_names'`);
+      let error: unknown = null;
+      try {
+        await db.migrate([third, second]);
+      } catch (e) {
+        error = e;
+      }
+      return {
+        recorded,
+        refused: error instanceof MigrationHistoryMismatchError ? error.version : String(error),
+      };
+    });
+    expect(outcome).toEqual({ recorded: ["Create a", "Create b"], refused: 1 });
+  });
+
   test("trusts and records the applied entries of a database migrated before names were kept", async () => {
     const names = await runOnEmptyDatabase(async (db) => {
       await db.migrate([first, second]);
