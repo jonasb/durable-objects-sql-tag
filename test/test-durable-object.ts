@@ -33,7 +33,8 @@ interface DB {
   };
 }
 
-const migrations: MigrationVersionDefinition[] = [
+/** The migrations the test DO applies in its constructor. */
+export const TEST_MIGRATIONS: MigrationVersionDefinition[] = [
   {
     name: "Initial schema",
     migrate(db) {
@@ -70,7 +71,7 @@ export class TestDurableObject extends DurableObject {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.db = wrapDatabase(ctx.storage);
-    ctx.blockConcurrencyWhile(() => this.db.migrate(migrations));
+    ctx.blockConcurrencyWhile(() => this.db.migrate(TEST_MIGRATIONS));
   }
 
   async fetch(request: Request): Promise<Response> {

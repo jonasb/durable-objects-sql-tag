@@ -1,4 +1,4 @@
-import type { DurableObjectStorage, SqlStorage } from "@cloudflare/workers-types";
+import type { DurableObjectStorage, SqlStorage, SqlStorageValue } from "@cloudflare/workers-types";
 import {
   sql,
   type PreparedStatement,
@@ -185,6 +185,103 @@ function createWrapper(
   return wrapper;
 }
 
+/**
+ * Thrown by `migrate()` when the migrations a database has applied, recorded by name, are not the
+ * first entries of the list it is given: an entry was renamed, removed, reordered or inserted
+ * after the database applied it. Nothing is migrated, since the list no longer describes the
+ * database's schema. Write a migration that brings existing databases along instead of editing an
+ * applied one.
+ */
+export class MigrationHistoryMismatchError extends Error {
+  /** The version (1-based) of the first entry whose name differs. */
+  readonly version: number;
+  /** The name the database recorded for that version. */
+  readonly appliedName: string;
+  /** The name the list has at that version. */
+  readonly listedName: string;
+
+  constructor(version: number, appliedName: string, listedName: string) {
+    super(
+      `Migration history mismatch: the database applied "${appliedName}" as version ${version}, ` +
+        `but the list has "${listedName}" there`,
+    );
+    this.name = "MigrationHistoryMismatchError";
+    this.version = version;
+    this.appliedName = appliedName;
+    this.listedName = listedName;
+  }
+}
+
+// The metadata key under which the names of the applied migrations are stored, in order, as a
+// JSON array, beside `schema_version`.
+const MIGRATION_NAMES_KEY = "schema_migration_names";
+
+function getAppliedMigrationNames(sql: SqlStorage): string[] | null {
+  const result = sql
+    .exec<{ value: SqlStorageValue }>(
+      "SELECT value FROM metadata WHERE key = ?",
+      MIGRATION_NAMES_KEY,
+    )
+    .toArray();
+  if (result.length === 0) return null;
+  const stored = result[0]!.value;
+  let parsed: unknown = null;
+  if (typeof stored === "string") {
+    try {
+      parsed = JSON.parse(stored);
+    } catch {
+      // Not JSON: refused below as an invalid value.
+    }
+  }
+  if (!Array.isArray(parsed) || !parsed.every((name) => typeof name === "string")) {
+    throw new Error(`Invalid ${MIGRATION_NAMES_KEY}: ${String(stored)}`);
+  }
+  return parsed as string[];
+}
+
+function setAppliedMigrationNames(db: RootDatabaseWrapper, names: readonly string[]): void {
+  const value = JSON.stringify(names);
+  db.run(sql`INSERT INTO metadata (key, value)
+             VALUES (${MIGRATION_NAMES_KEY}, ${value})
+             ON CONFLICT(key) DO UPDATE SET value = ${value}`);
+}
+
+// Check that the database's recorded migration names head `versions`, as far as both go, and
+// record the names of applied migrations that have none (see below), so the check covers them
+// from here on.
+function verifyMigrationHistory(
+  storage: DurableObjectStorage,
+  db: RootDatabaseWrapper,
+  versions: MigrationVersionDefinition[],
+  appliedVersion: number,
+): void {
+  const applied = getAppliedMigrationNames(storage.sql) ?? [];
+  if (applied.length > appliedVersion) {
+    throw new Error(
+      `Invalid ${MIGRATION_NAMES_KEY}: ${applied.length} names recorded for schema_version ${appliedVersion}`,
+    );
+  }
+  // The recorded names must still head the list. A list shorter than them (a rollback to an
+  // earlier release) is checked as far as it goes and applies nothing.
+  const checked = Math.min(applied.length, versions.length);
+  for (let index = 0; index < checked; index++) {
+    const listedName = versions[index]!.name;
+    if (listedName !== applied[index]) {
+      throw new MigrationHistoryMismatchError(index + 1, applied[index]!, listedName);
+    }
+  }
+  // Fewer names than the applied version: the database was migrated before names were recorded,
+  // or an older release of this library applied the rest. Those are trusted and their names
+  // recorded, but only once the list covers the applied version; a shorter list records nothing,
+  // so the full list restored later still backfills.
+  if (applied.length < appliedVersion && versions.length >= appliedVersion) {
+    setAppliedMigrationNames(
+      db,
+      versions.slice(0, appliedVersion).map((it) => it.name),
+    );
+  }
+}
+
 function getSchemaVersion(sql: SqlStorage): number {
   sql.exec("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value ANY) STRICT");
 
@@ -208,9 +305,11 @@ async function migrateDatabase(
   options: MigrateOptions | undefined,
 ): Promise<void> {
   const initialVersion = getSchemaVersion(storage.sql);
+  verifyMigrationHistory(storage, db, versions, initialVersion);
 
   const finalTargetVersion = versions.length;
-  if (initialVersion === finalTargetVersion) {
+  // Nothing to apply, including for a list shorter than what was applied (a rollback).
+  if (initialVersion >= finalTargetVersion) {
     return;
   }
 
@@ -223,10 +322,11 @@ async function migrateDatabase(
 
     options?.onMigrate?.({ targetVersion, definition });
 
+    const appliedNames = versions.slice(0, targetVersion).map((it) => it.name);
     if (definition.disableForeignKeys) {
-      await applyMigrationWithoutForeignKeys(storage, db, definition, targetVersion);
+      await applyMigrationWithoutForeignKeys(storage, db, definition, targetVersion, appliedNames);
     } else {
-      applyMigration(db, definition, targetVersion);
+      applyMigration(db, definition, targetVersion, appliedNames);
     }
   }
 }
@@ -235,6 +335,7 @@ function applyMigration(
   db: RootDatabaseWrapper,
   definition: MigrationVersionDefinition,
   targetVersion: number,
+  appliedNames: readonly string[],
 ): void {
   if (definition.beforeMigrate) {
     definition.beforeMigrate(db);
@@ -244,6 +345,7 @@ function applyMigration(
   db.run(sql`INSERT INTO metadata (key, value)
              VALUES ("schema_version", ${targetVersion})
              ON CONFLICT(key) DO UPDATE SET value = ${targetVersion}`);
+  setAppliedMigrationNames(db, appliedNames);
 }
 
 async function applyMigrationWithoutForeignKeys(
@@ -251,6 +353,7 @@ async function applyMigrationWithoutForeignKeys(
   db: RootDatabaseWrapper,
   definition: MigrationVersionDefinition,
   targetVersion: number,
+  appliedNames: readonly string[],
 ): Promise<void> {
   // PRAGMA foreign_keys is a no-op while a transaction is open, and Durable Objects keeps an
   // implicit transaction open across statements. Commit it first so the toggle takes effect.
@@ -270,7 +373,7 @@ async function applyMigrationWithoutForeignKeys(
 
   try {
     storage.transactionSync(() => {
-      applyMigration(db, definition, targetVersion);
+      applyMigration(db, definition, targetVersion, appliedNames);
       // With enforcement off, a dangling reference the migration introduced won't throw on its
       // own, and re-enabling foreign keys doesn't re-validate existing rows — so check explicitly.
       // A violation throws, rolling back the whole transaction (including the schema_version bump).
