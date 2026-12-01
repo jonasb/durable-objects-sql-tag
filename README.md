@@ -124,6 +124,16 @@ Call `db.migrate(migrations)` to apply pending migrations. It is **async** (see
 `ctx.blockConcurrencyWhile` in the Durable Object constructor, which also ensures requests wait
 until migrations finish. The applied version is tracked in a `metadata` table.
 
+The list is append-only: a database records the version and the name of each migration it has
+applied, and `migrate()` checks that those names still head the list before applying more. A
+migration renamed, removed, reordered or inserted after a database applied it makes `migrate()`
+throw a `MigrationHistoryMismatchError` naming the first differing version, and nothing is
+applied; write a new migration that brings existing databases along instead. A database migrated
+before names were recorded has its applied migrations trusted, and their names recorded, on its
+next `migrate()`. A list shorter than what was applied (a rollback) is checked as far as it goes
+and applies nothing. Names are checked, not what a migration runs, so keep an applied migration's
+body unchanged too.
+
 ```ts
 const migrations: MigrationVersionDefinition[] = [
   {

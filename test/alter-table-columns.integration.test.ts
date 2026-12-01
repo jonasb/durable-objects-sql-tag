@@ -2,6 +2,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
 import { alterTableColumns, sql, wrapDatabase, type AlterTableColumnAction } from "../src/index.js";
 import { createTestContext } from "./test-helpers.js";
+import { TEST_MIGRATIONS } from "./test-durable-object.js";
 
 const { urlWithInstance } = createTestContext("test-alter-table-columns");
 
@@ -380,12 +381,10 @@ describe("alterTableColumns", () => {
       db.run(sql`INSERT INTO doc VALUES (1, 'title')`);
       db.run(sql`INSERT INTO doc_event VALUES (10, 1, 'keep me')`);
 
-      // The TestDurableObject constructor already migrated to version 2, so this migration sits at
-      // index 2; the first two entries are placeholders that won't re-run.
-      const noop = { name: "already applied", migrate() {} };
+      // The TestDurableObject constructor already applied TEST_MIGRATIONS, so this migration sits
+      // right after them.
       await db.migrate([
-        noop,
-        noop,
+        ...TEST_MIGRATIONS,
         {
           name: "Make doc.title optional",
           disableForeignKeys: true,
@@ -430,12 +429,10 @@ describe("alterTableColumns", () => {
         ) STRICT
       `);
 
-      const noop = { name: "already applied", migrate() {} };
       let error: string | null = null;
       try {
         await db.migrate([
-          noop,
-          noop,
+          ...TEST_MIGRATIONS,
           {
             name: "Insert an orphan event",
             disableForeignKeys: true,
