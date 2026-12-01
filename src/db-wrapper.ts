@@ -1,4 +1,4 @@
-import type { DurableObjectStorage, SqlStorage } from "@cloudflare/workers-types";
+import type { DurableObjectStorage, SqlStorage, SqlStorageValue } from "@cloudflare/workers-types";
 import {
   sql,
   type PreparedStatement,
@@ -218,13 +218,23 @@ const MIGRATION_NAMES_KEY = "schema_migration_names";
 
 function getAppliedMigrationNames(sql: SqlStorage): string[] | null {
   const result = sql
-    .exec<{ value: string }>(`SELECT value FROM metadata WHERE key = "${MIGRATION_NAMES_KEY}"`)
+    .exec<{ value: SqlStorageValue }>(
+      "SELECT value FROM metadata WHERE key = ?",
+      MIGRATION_NAMES_KEY,
+    )
     .toArray();
   if (result.length === 0) return null;
-  const parsed: unknown =
-    typeof result[0]!.value === "string" ? JSON.parse(result[0]!.value) : null;
+  const stored = result[0]!.value;
+  let parsed: unknown = null;
+  if (typeof stored === "string") {
+    try {
+      parsed = JSON.parse(stored);
+    } catch {
+      // Not JSON: refused below as an invalid value.
+    }
+  }
   if (!Array.isArray(parsed) || !parsed.every((name) => typeof name === "string")) {
-    throw new Error(`Invalid ${MIGRATION_NAMES_KEY}: ${String(result[0]!.value)}`);
+    throw new Error(`Invalid ${MIGRATION_NAMES_KEY}: ${String(stored)}`);
   }
   return parsed as string[];
 }
@@ -298,7 +308,8 @@ async function migrateDatabase(
   verifyMigrationHistory(storage, db, versions, initialVersion);
 
   const finalTargetVersion = versions.length;
-  if (initialVersion === finalTargetVersion) {
+  // Nothing to apply, including for a list shorter than what was applied (a rollback).
+  if (initialVersion >= finalTargetVersion) {
     return;
   }
 

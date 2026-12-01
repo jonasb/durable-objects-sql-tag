@@ -239,6 +239,39 @@ describe("migration history", () => {
     expect(outcome).toEqual({ recorded: ["Create a", "Create b"], refused: 1 });
   });
 
+  test("refuses stored names that are malformed or outnumber the applied version", async () => {
+    const errors = await runOnEmptyDatabase(async (db) => {
+      await db.migrate([first, second]);
+      const outcomes: string[] = [];
+      for (const value of ["not json", '{"a":1}', "[1]", '["Create a","Create b","Create c"]']) {
+        db.run(sql`UPDATE metadata SET value = ${value} WHERE key = 'schema_migration_names'`);
+        try {
+          await db.migrate([first, second]);
+          outcomes.push("applied");
+        } catch (e) {
+          outcomes.push(e instanceof Error ? `${e.constructor.name}: ${e.message}` : String(e));
+        }
+      }
+      return outcomes;
+    });
+    expect(errors).toEqual([
+      "Error: Invalid schema_migration_names: not json",
+      'Error: Invalid schema_migration_names: {"a":1}',
+      "Error: Invalid schema_migration_names: [1]",
+      "Error: Invalid schema_migration_names: 3 names recorded for schema_version 2",
+    ]);
+  });
+
+  test("runs no beforeMigration for a list shorter than what was applied", async () => {
+    const calls = await runOnEmptyDatabase(async (db) => {
+      await db.migrate([first, second]);
+      const seen: number[] = [];
+      await db.migrate([first], { beforeMigration: (pending) => seen.push(pending.length) });
+      return seen;
+    });
+    expect(calls).toEqual([]);
+  });
+
   test("trusts and records the applied entries of a database migrated before names were kept", async () => {
     const names = await runOnEmptyDatabase(async (db) => {
       await db.migrate([first, second]);
